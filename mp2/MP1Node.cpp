@@ -170,6 +170,7 @@ int MP1Node::introduceSelfToGroup(Address *joinaddr)
         log->LOG(&memberNode->addr, "Starting up group...");
 #endif
         memberNode->inGroup = true;
+        addToMemberList(*joinaddr, memberNode->heartbeat);
     }
     else
     {
@@ -202,9 +203,9 @@ int MP1Node::introduceSelfToGroup(Address *joinaddr)
  */
 int MP1Node::finishUpThisNode()
 {
-    /*
-     * Your code goes here
-     */
+    memberNode->memberList.clear();
+    memberNode->inGroup = false;
+    return 0;
 }
 
 /**
@@ -263,9 +264,144 @@ void MP1Node::checkMessages()
  */
 bool MP1Node::recvCallBack(void *env, char *data, int size)
 {
-    /*
-     * Your code goes here
-     */
+    MessageHdr *msg = (MessageHdr *)data;
+
+#ifdef DEBUGLOG
+    static char s[1024];
+#endif
+
+    if (msg->msgType == JOINREQ)
+    {
+        Address sender;
+        long heartbeat;
+
+        // 1. Read addr and hearbeat message, skip header
+        memcpy(sender.addr, (char *)(msg + 1), sizeof(memberNode->addr.addr));
+        memcpy(&heartbeat, (char *)(msg + 1) + 1 + sizeof(memberNode->addr.addr), sizeof(long));
+
+        // 2. Add to member list
+        addToMemberList(sender, heartbeat);
+
+        // process adds member and needs to log it
+        log->logNodeAdd(&memberNode->addr, &sender);
+
+#ifdef DEBUGLOG
+        log->LOG(&memberNode->addr, "Add entry to member list");
+#endif
+
+        // 3. Respond with JOINREP
+
+        // decide of structure
+        // [Header][MemberListEntry * Size of member list (N)] - chose simplest structure
+        size_t memberListSize = sizeof(MemberListEntry) * memberNode->memberList.size();
+        size_t msgsize = sizeof(MessageHdr) + memberListSize;
+        MessageHdr *msgResponse = (MessageHdr *)malloc(msgsize * sizeof(char));
+
+        // create JOINREP message: format of data is [Header][MemberListEntry * N]
+        msgResponse->msgType = JOINREP;
+        memcpy((char *)(msgResponse + 1), memberNode->memberList.data(), memberListSize);
+
+#ifdef DEBUGLOG
+        sprintf(s, "Sending JOINREP");
+        log->LOG(&memberNode->addr, s);
+#endif
+
+        // send JOINREP message back to the joining node
+        emulNet->ENsend(&memberNode->addr, &sender, (char *)msgResponse, msgsize);
+        free(msgResponse);
+    }
+    else if (msg->msgType == JOINREP)
+    {
+        memberNode->inGroup = true;
+
+#ifdef DEBUGLOG
+        log->LOG(&memberNode->addr, "Joined group");
+#endif
+
+        int n = (size - sizeof(MessageHdr)) / sizeof(MemberListEntry);
+        MemberListEntry *entriesRecv = (MemberListEntry *)(msg + 1); // skip header
+
+        // adding every new member into list
+        for (int i = 0; i < n; ++i)
+        {
+            // skip if member exists already to help reduce false positives
+            bool exists = false;
+            for (auto &myEntry : memberNode->memberList)
+            {
+                // find recv entry with entry in my membership
+                if (myEntry.id == entriesRecv[i].id && myEntry.port == entriesRecv[i].port)
+                {
+                    exists = true;
+                    break; // stop looking through list and exit
+                }
+            }
+
+            if (exists)
+                continue; // don't add this row to my membership list
+
+            Address memberAddr = makeNewAddr(entriesRecv[i].id, entriesRecv[i].port);
+            addToMemberList(memberAddr, entriesRecv[i].heartbeat);
+
+            if (memberAddr != memberNode->addr)
+            {
+                // log joins for other nodes
+                log->logNodeAdd(&memberNode->addr, &memberAddr);
+
+#ifdef DEBUGLOG
+                log->LOG(&memberNode->addr, "Add entry to member list");
+#endif
+            }
+        }
+    }
+    else if (msg->msgType == GOSSIP)
+    {
+        int n = (size - sizeof(MessageHdr)) / sizeof(MemberListEntry);
+        MemberListEntry *entriesRecv = (MemberListEntry *)(msg + 1); // skip header
+
+        for (int i = 0; i < n; ++i)
+        {
+            // skip my own row in membership list I received
+            if (isThisMe(entriesRecv[i]))
+                continue;
+
+            MemberListEntry *row = nullptr;
+            for (auto &myEntry : memberNode->memberList)
+            {
+                // try to find recv entry with entry in my membership
+                if (myEntry.id == entriesRecv[i].id && myEntry.port == entriesRecv[i].port)
+                {
+                    row = &myEntry;
+                    break;
+                }
+            }
+
+            // add to membership list if recv entry not in my membership list
+            if (row == nullptr)
+            {
+                // new member in recv entries so create new entry
+                Address memberAddr = makeNewAddr(entriesRecv[i].id, entriesRecv[i].port);
+                addToMemberList(memberAddr, entriesRecv[i].heartbeat);
+
+                // log new addition
+                log->logNodeAdd(&memberNode->addr, &memberAddr);
+
+#ifdef DEBUGLOG
+                log->LOG(&memberNode->addr, "Add entry to member list");
+#endif
+            }
+            else if (entriesRecv[i].heartbeat > row->heartbeat)
+            {
+                // replace my heartbeat for this row with the receiver and update time
+                row->heartbeat = entriesRecv[i].heartbeat;
+                row->timestamp = par->getcurrtime();
+            }
+            // otherwise no need for change
+        }
+    }
+
+    free(msg);
+
+    return true;
 }
 
 /**
@@ -277,10 +413,71 @@ bool MP1Node::recvCallBack(void *env, char *data, int size)
  */
 void MP1Node::nodeLoopOps()
 {
+    memberNode->heartbeat++;
+    auto entry = memberNode->memberList.begin();
 
-    /*
-     * Your code goes here
-     */
+    // remove failed nodes from propagation so that I'm not sending failed notes
+    vector<MemberListEntry> currNodesAlive;
+
+    while (entry != memberNode->memberList.end())
+    {
+        if (isThisMe(*entry))
+        {
+            // don't delete myself, update new heartbeat and time
+            entry->heartbeat = memberNode->heartbeat;
+            entry->timestamp = par->getcurrtime();
+            currNodesAlive.push_back(*entry);
+            ++entry;
+            continue;
+        }
+
+        long timeSinceAlive = par->getcurrtime() - entry->timestamp;
+
+        // must wait a t cleanup (TREMOVE in this case) after TFAIL to delete row
+        if (timeSinceAlive > TFAIL + TREMOVE)
+        {
+            Address memberAddr = makeNewAddr(entry->id, entry->port);
+            // log removal
+            log->logNodeRemove(&memberNode->addr, &memberAddr);
+            entry = memberNode->memberList.erase(entry); // increments to next entry
+
+#ifdef DEBUGLOG
+            log->LOG(&memberNode->addr, "Deleted entry to member list");
+#endif
+        }
+        else
+        {
+            if (timeSinceAlive <= TFAIL)
+                currNodesAlive.push_back(*entry);
+            ++entry;
+        }
+    }
+
+    // propogate membership list with gossip -> sends its current alive membership list (currNodesAlive)
+    // to a few of its neighbors
+    size_t memberListSize = sizeof(MemberListEntry) * currNodesAlive.size();
+    size_t msgsize = sizeof(MessageHdr) + memberListSize;
+    MessageHdr *gossipMsg = (MessageHdr *)malloc(msgsize);
+
+    gossipMsg->msgType = GOSSIP;
+    memcpy((char *)(gossipMsg + 1), currNodesAlive.data(), memberListSize);
+
+    for (int neighbor = 0; neighbor < NEIGHBORS; ++neighbor)
+    {
+        // randomize so no clustering
+        int randomNeighbor = rand() % currNodesAlive.size();
+        MemberListEntry &row = currNodesAlive[randomNeighbor];
+
+        // skip if it generates me as the neighbor
+        if (isThisMe(row))
+            continue;
+
+        Address neighborAddr = makeNewAddr(row.id, row.port);
+
+        emulNet->ENsend(&memberNode->addr, &neighborAddr, (char *)gossipMsg, msgsize);
+    }
+
+    free(gossipMsg);
 
     return;
 }
@@ -329,4 +526,31 @@ void MP1Node::printAddress(Address *addr)
 {
     printf("%d.%d.%d.%d:%d \n", addr->addr[0], addr->addr[1], addr->addr[2],
            addr->addr[3], *(short *)&addr->addr[4]);
+}
+
+Address MP1Node::makeNewAddr(int id, short port)
+{
+    Address a;
+    memcpy(&a.addr, &id, sizeof(int));
+    memcpy(&a.addr[4], &port, sizeof(short));
+    return a;
+}
+
+void MP1Node::addToMemberList(const Address &a, long heartbeat)
+{
+    MemberListEntry e;
+    int id = *(int *)(&a.addr);
+    short port = *(short *)(&a.addr[4]);
+
+    e.id = id;
+    e.port = port;
+    e.heartbeat = heartbeat;
+    e.timestamp = par->getcurrtime();
+
+    memberNode->memberList.push_back(e);
+}
+
+bool MP1Node::isThisMe(const MemberListEntry &e)
+{
+    return e.id == *(int *)(&memberNode->addr.addr[0]) && e.port == *(short *)(&memberNode->addr.addr[4]);
 }
