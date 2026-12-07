@@ -232,7 +232,7 @@ string MP2Node::readKey(string key)
 		return "";
 	}
 
-	Entry e(ht->read(key));
+	Entry e(data);
 	return e.value;
 }
 
@@ -312,34 +312,62 @@ void MP2Node::checkMessages()
 		switch (m.type)
 		{
 		case CREATE:
+		{
 			ok = createKeyValue(m.key, m.value, m.replica);
 			if (ok)
 				log->logCreateSuccess(&memberNode->addr, false, m.transID, m.key, m.value);
 			else
 				log->logCreateFail(&memberNode->addr, false, m.transID, m.key, m.value);
+
+			// make reply, send if success or fail
+			Message reply(m.transID, memberNode->addr, REPLY, ok);
+			emulNet->ENsend(&memberNode->addr, &m.fromAddr, reply.toString());
+
 			break;
+		}
 		case READ:
+		{
 			string value = readKey(m.key);
 			ok = (value != "");
 			if (ok)
 				log->logReadSuccess(&memberNode->addr, false, m.transID, m.key, value);
 			else
 				log->logReadFail(&memberNode->addr, false, m.transID, m.key);
+
+			// make read reply, send value regardless if success or fail
+			Message reply(m.transID, memberNode->addr, value);
+			emulNet->ENsend(&memberNode->addr, &m.fromAddr, reply.toString());
+
 			break;
+		}
 		case UPDATE:
+		{
 			ok = updateKeyValue(m.key, m.value, m.replica);
 			if (ok)
 				log->logUpdateSuccess(&memberNode->addr, false, m.transID, m.key, m.value);
 			else
 				log->logUpdateFail(&memberNode->addr, false, m.transID, m.key, m.value);
+
+			// make reply, send if success or fail
+			Message reply(m.transID, memberNode->addr, REPLY, ok);
+			emulNet->ENsend(&memberNode->addr, &m.fromAddr, reply.toString());
+
 			break;
+		}
 		case DELETE:
+		{
 			ok = deletekey(m.key);
 			if (ok)
 				log->logDeleteSuccess(&memberNode->addr, false, m.transID, m.key);
 			else
 				log->logDeleteFail(&memberNode->addr, false, m.transID, m.key);
+
+			// make reply, send if success or fail
+			Message reply(m.transID, memberNode->addr, REPLY, ok);
+			emulNet->ENsend(&memberNode->addr, &m.fromAddr, reply.toString());
+
 			break;
+		}
 		default:
 			break;
 		}
