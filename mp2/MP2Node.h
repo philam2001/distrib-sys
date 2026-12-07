@@ -32,7 +32,8 @@
  * 				3) Server side CRUD APIs
  * 				4) Client side CRUD APIs
  */
-class MP2Node {
+class MP2Node
+{
 private:
 	// Vector holding the next two neighbors in the ring who have my replicas
 	vector<Node> hasMyReplicas;
@@ -41,23 +42,27 @@ private:
 	// Ring
 	vector<Node> ring;
 	// Hash Table
-	HashTable * ht;
+	HashTable *ht;
 	// Member representing this member
 	Member *memberNode;
 	// Params object
 	Params *par;
 	// Object of EmulNet
-	EmulNet * emulNet;
+	EmulNet *emulNet;
 	// Object of Log
-	Log * log;
+	Log *log;
 	// string delimiter
 	string delimiter;
 	// Transaction map
-	map<int, Message>transMap;
+	map<int, Message> transMap;
+
+	void clientSendToReplicas(MessageType mType, string key);
+	void clientSendToReplicas(MessageType mType, string key, string value);
 
 public:
 	MP2Node(Member *memberNode, Params *par, EmulNet *emulNet, Log *log, Address *addressOfMember);
-	Member * getMemberNode() {
+	Member *getMemberNode()
+	{
 		return this->memberNode;
 	}
 
@@ -65,7 +70,8 @@ public:
 	void updateRing();
 	vector<Node> getMembershipList();
 	size_t hashFunction(string key);
-	bool compareNode(const Node& first, const Node& second) {
+	bool compareNode(const Node &first, const Node &second)
+	{
 		return first.nodeHashCode < second.nodeHashCode;
 	}
 
@@ -93,7 +99,7 @@ public:
 
 	// stabilization protocol - handle multiple failures
 	void stabilizationProtocol();
-	
+
 	~MP2Node();
 };
 
