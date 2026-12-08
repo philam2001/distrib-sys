@@ -207,6 +207,7 @@ bool MP2Node::createKeyValue(string key, string value, ReplicaType replica)
 	 * Implement this
 	 */
 	// Insert key, value, replicaType into the hash table
+	// use Entry to pack replica
 
 	Entry e(value, par->getcurrtime(), replica);
 	return ht->create(key, e.convertToString());
@@ -309,6 +310,7 @@ void MP2Node::checkMessages()
 		bool ok;
 		Message m(message);
 
+		// CRUD + Coordinator
 		switch (m.type)
 		{
 		case CREATE:
@@ -368,6 +370,64 @@ void MP2Node::checkMessages()
 
 			break;
 		}
+		case REPLY:
+		{
+			auto it = transMap.find(m.transID);
+			if (it == transMap.end())
+				break;
+
+			Transaction &t = it->second;
+			// only increment count on success
+			if (m.success)
+			{
+				t.countSuccess++;
+			}
+
+			// if 2 or more are alive, we can remove this transaction message in the map
+			// we also send coordinator message
+			if (t.countSuccess >= 2)
+			{
+				switch (t.msg.type)
+				{
+				case CREATE:
+					log->logCreateSuccess(&memberNode->addr, true, t.msg.transID, t.msg.key, t.msg.value);
+					break;
+				case UPDATE:
+					log->logUpdateSuccess(&memberNode->addr, true, t.msg.transID, t.msg.key, t.msg.value);
+					break;
+				case DELETE:
+					log->logDeleteSuccess(&memberNode->addr, true, t.msg.transID, t.msg.key);
+					break;
+				default:
+					break;
+				}
+
+				// then we delete
+				transMap.erase(it);
+			}
+			break;
+		}
+		case READREPLY:
+		{
+			auto it = transMap.find(m.transID);
+			if (it == transMap.end())
+				break;
+
+			Transaction &t = it->second;
+			// only increment count on success
+			if (!m.value.empty())
+			{
+				t.countSuccess++;
+			}
+
+			if (t.countSuccess >= 2)
+			{
+				log->logReadSuccess(&memberNode->addr, true, t.msg.transID, t.msg.key, m.value);
+				// then we delete
+				transMap.erase(it);
+			}
+			break;
+		}
 		default:
 			break;
 		}
@@ -377,6 +437,39 @@ void MP2Node::checkMessages()
 	 * This function should also ensure all READ and UPDATE operation
 	 * get QUORUM replies
 	 */
+
+	// Going to see what times out, transmap sorted in order because of map so oldest(earliest transID)
+	// should get deleted if timeout 5 for now? 1RTT per message, don't want to timeout too early or too late
+
+	for (auto it = transMap.begin(); it != transMap.end();)
+	{
+		Transaction &t = it->second;
+		if (par->getcurrtime() - t.currTime >= TIMEOUT)
+		{
+			switch (t.msg.type)
+			{
+			case CREATE:
+				log->logCreateFail(&memberNode->addr, true, t.msg.transID, t.msg.key, t.msg.value);
+				break;
+			case UPDATE:
+				log->logUpdateFail(&memberNode->addr, true, t.msg.transID, t.msg.key, t.msg.value);
+				break;
+			case DELETE:
+				log->logDeleteFail(&memberNode->addr, true, t.msg.transID, t.msg.key);
+				break;
+			case READ:
+				log->logReadFail(&memberNode->addr, true, t.msg.transID, t.msg.key);
+				break;
+			default:
+				break;
+			}
+			it = transMap.erase(it);
+		}
+		else
+		{
+			break; // realize you can break out early bc earlier messages will be earlier
+		}
+	}
 }
 
 /**
@@ -459,12 +552,20 @@ void MP2Node::stabilizationProtocol()
 	/*
 	 * Implement this
 	 */
+
+	// node can't see other hashtable so just send anyways regardless of checking if key is there so we shall always retain 3 copies
+	for (const auto &h : ht->hashTable)
+	{
+		const string &key = h.first;
+		Entry e(h.second);
+		sendWithReplicaType(STABILIZATION_T_ID, CREATE, key, e.value);
+	}
 }
 
 // Helper Functions
 
 // READ / DELETE
-void MP2Node::clientSendToReplicas(MessageType mType, string key)
+void MP2Node::clientSendToReplicas(MessageType mType, const string &key)
 {
 	vector<Node> replicas = findNodes(key);
 	Message msg(g_transID, memberNode->addr, mType, key);
@@ -474,25 +575,33 @@ void MP2Node::clientSendToReplicas(MessageType mType, string key)
 		emulNet->ENsend(&memberNode->addr, replicas[i].getAddress(), msg.toString());
 	}
 
-	transMap.emplace(g_transID, msg);
+	Transaction t(msg, par->getcurrtime());
+	transMap.emplace(g_transID, t);
 
 	++g_transID;
 }
 
 // CREATE / UPDATE
-void MP2Node::clientSendToReplicas(MessageType mType, string key, string value)
+void MP2Node::clientSendToReplicas(MessageType mType, const string &key, const string &value)
+{
+	sendWithReplicaType(g_transID, mType, key, value);
+
+	Message msg(g_transID, memberNode->addr, mType, key, value);
+	Transaction t(msg, par->getcurrtime());
+	transMap.emplace(g_transID, t);
+
+	++g_transID;
+}
+
+// Send with replica types
+void MP2Node::sendWithReplicaType(const int id, MessageType mType, const string &key, const string &value)
 {
 	vector<Node> replicas = findNodes(key);
 	constexpr std::array<ReplicaType, 3> rType = {ReplicaType::PRIMARY, ReplicaType::SECONDARY, ReplicaType::TERTIARY};
 
 	for (int i = 0; i < (int)replicas.size(); ++i)
 	{
-		Message msg(g_transID, memberNode->addr, mType, key, value, rType[i]);
+		Message msg(id, memberNode->addr, mType, key, value, rType[i]);
 		emulNet->ENsend(&memberNode->addr, replicas[i].getAddress(), msg.toString());
 	}
-
-	Message msg(g_transID, memberNode->addr, mType, key, value);
-	transMap.emplace(g_transID, msg);
-
-	++g_transID;
 }

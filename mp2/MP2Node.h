@@ -22,6 +22,18 @@
 #include "Message.h"
 #include "Queue.h"
 
+const int TIMEOUT = 5;
+const int STABILIZATION_T_ID = -1;
+// Transaction struct to count replica successes and time
+struct Transaction
+{
+	Message msg;
+	int countSuccess;
+	int currTime;
+
+	Transaction(const Message &m, int time) : msg(m), countSuccess(0), currTime(time) {};
+};
+
 /**
  * CLASS NAME: MP2Node
  *
@@ -36,7 +48,8 @@ class MP2Node
 {
 private:
 	// Vector holding the next two neighbors in the ring who have my replicas
-	vector<Node> hasMyReplicas;
+	vector<Node>
+		hasMyReplicas;
 	// Vector holding the previous two neighbors in the ring whose replicas I have
 	vector<Node> haveReplicasOf;
 	// Ring
@@ -54,10 +67,12 @@ private:
 	// string delimiter
 	string delimiter;
 	// Transaction map
-	map<int, Message> transMap;
+	// map<int, Message> transMap;
+	map<int, Transaction> transMap;
 
-	void clientSendToReplicas(MessageType mType, string key);
-	void clientSendToReplicas(MessageType mType, string key, string value);
+	void clientSendToReplicas(MessageType mType, const string &key);
+	void clientSendToReplicas(MessageType mType, const string &key, const string &value);
+	void sendWithReplicaType(const int id, MessageType mType, const string &key, const string &value);
 
 public:
 	MP2Node(Member *memberNode, Params *par, EmulNet *emulNet, Log *log, Address *addressOfMember);
